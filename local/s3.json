@@ -1,0 +1,9 @@
+{
+  "identities": [
+    {
+      "name": "local-etl",
+      "credentials": [{"accessKey": "etl-local", "secretKey": "etl-local-secret"}],
+      "actions": ["Admin", "Read", "Write", "List", "Tagging"]
+    }
+  ]
+}

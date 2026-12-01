@@ -1,0 +1,149 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: etl-postgres
+    environment:
+      POSTGRES_DB: oltp
+      POSTGRES_USER: etl
+      POSTGRES_PASSWORD: etl
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./local/init-postgres.sql:/docker-entrypoint-initdb.d/01-init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U etl -d oltp"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  s3:
+    image: chrislusf/seaweedfs:4.00
+    command: ["server", "-s3", "-dir=/data", "-ip=s3", "-ip.bind=0.0.0.0", "-master.peers=none", "-s3.config=/etc/seaweedfs/s3.json"]
+    ports:
+      - "127.0.0.1:8333:8333"
+    volumes:
+      - s3-data:/data
+      - ./local/s3.json:/etc/seaweedfs/s3.json:ro
+
+  s3-seed:
+    image: amazon/aws-cli:2.27.49
+    depends_on:
+      s3:
+        condition: service_started
+    environment:
+      AWS_ACCESS_KEY_ID: "etl-local"
+      AWS_SECRET_ACCESS_KEY: "etl-local-secret"
+      AWS_DEFAULT_REGION: "us-east-1"
+      AWS_MAX_ATTEMPTS: "1"
+      AWS_REQUEST_CHECKSUM_CALCULATION: "when_required"
+      S3_ENDPOINT: "http://s3:8333"
+    volumes:
+      - ./local/sample-data:/sample-data:ro
+      - ./local/seed-s3.sh:/seed-s3.sh:ro
+    entrypoint: ["/bin/sh", "/seed-s3.sh"]
+
+  orchestrator-mock:
+    image: mendhak/http-https-echo:35
+    container_name: etl-orchestrator-mock
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  spark-etl-job:
+    image: sbtscala/scala-sbt:eclipse-temurin-17_1.x
+    container_name: etl-spark-runner
+    depends_on:
+      postgres:
+        condition: service_healthy
+      s3-seed:
+        condition: service_completed_successfully
+      orchestrator-mock:
+        condition: service_started
+      pushgateway:
+        condition: service_started
+    working_dir: /app
+    volumes:
+      - ./:/app
+    environment:
+      PUSHGATEWAY_URL: "http://pushgateway:9091"
+      SPARK_MASTER: "local[*]"
+      S3_ENDPOINT: "http://s3:8333"
+      AWS_ACCESS_KEY_ID: "etl-local"
+      AWS_SECRET_ACCESS_KEY: "etl-local-secret"
+      AWS_REGION: "us-east-1"
+      SILVER_BUCKET: "s3a://etl-lake/silver"
+      PG_URL: "jdbc:postgresql://postgres:5432/oltp?stringtype=unspecified"
+      PG_USER: "etl"
+      PG_PASS: "etl"
+      ORCHESTRATOR_CALLBACK_URL: "http://orchestrator-mock:8080/api/v1/etl/callback"
+      JOB_PAYLOAD: |
+        {
+          "runId": "run_2026_11_30_001",
+          "datasetId": "orders_bundle",
+          "targetDb": "postgres",
+          "replayFromSilver": false,
+          "tables": [
+            {
+              "name": "order_items",
+              "s3InputPaths": ["s3a://etl-lake/bronze/orders_bundle/order_items/*.json"],
+              "primaryKeys": ["item_id"],
+              "orderingColumns": ["updated_at"],
+              "businessColumns": ["item_id", "order_id", "sku", "qty", "updated_at"]
+            },
+            {
+              "name": "orders",
+              "s3InputPaths": ["s3a://etl-lake/bronze/orders_bundle/orders/*.json"],
+              "primaryKeys": ["order_id"],
+              "orderingColumns": ["updated_at"],
+              "businessColumns": ["order_id", "customer_id", "total_amount", "updated_at"]
+            },
+            {
+              "name": "customers",
+              "s3InputPaths": ["s3a://etl-lake/bronze/orders_bundle/customers/*.json"],
+              "primaryKeys": ["customer_id"],
+              "orderingColumns": ["updated_at"],
+              "businessColumns": ["customer_id", "full_name", "email", "updated_at"]
+            }
+          ]
+        }
+    command: ["bash", "local/run-spark.sh"]
+
+  pushgateway:
+    image: prom/pushgateway:v1.11.1
+    command: ["--persistence.file=/data/metrics"]
+    volumes:
+      - pushgateway-data:/data
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    depends_on:
+      - pushgateway
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./local/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus-data:/prometheus
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    depends_on:
+      - prometheus
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ./local/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./local/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+
+  elasticmq:
+    image: softwaremill/elasticmq-native:1.6.13
+    profiles: ["sqs"]
+    ports:
+      - "127.0.0.1:9324:9324"
+    volumes:
+      - ./local/elasticmq.conf:/opt/elasticmq.conf:ro
+
+volumes:
+  postgres-data:
+  s3-data:
+  pushgateway-data:
+  prometheus-data:
